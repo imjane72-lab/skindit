@@ -9,14 +9,28 @@
  *   받기 시작하므로, 사용자는 "진행 중"임을 즉시 인지할 수 있음
  * - 서버는 SSE를 가공하지 않고 그대로 통과(pass-through)시켜 latency 최소화
  *
+ * [3-Tier RAG]
+ *   Tier 1 — 자체 큐레이션 성분 DB (클라이언트에서 prompt에 합성됨)
+ *   Tier 2 — 식약처 MFDS API (서버에서 prompt에 합성, 본 라우트)
+ *   Tier 3 — pgvector 유사 분석 회수 (본인 히스토리 한정, 본 라우트)
+ *   세 출처를 같은 prompt에 결합하고 Claude Haiku 4.5가 generation.
+ *
  * [흐름]
  * 1) Rate Limit 검사 (분당 5회, 일일 50회)
- * 2) 입력에서 성분명 추출 → 식약처 MFDS API 사전 조회 (검증된 컨텍스트 확보)
- * 3) MFDS 컨텍스트를 system prompt에 합쳐 Claude로 전달
- * 4) Anthropic 응답 본문(SSE)을 Response 객체에 그대로 실어 반환
+ * 2) 입력에서 성분명 추출
+ * 3) Tier 2(MFDS) + Tier 3(pgvector) 병렬 retrieval
+ * 4) 두 컨텍스트를 user message에 합쳐 Claude로 전달
+ * 5) Anthropic 응답 본문(SSE)을 Response 객체에 그대로 실어 반환
  */
 import { NextRequest, NextResponse } from "next/server";
+import { auth } from "@/lib/auth";
 import { getMfdsContext } from "@/lib/mfds-api";
+import {
+  generateEmbedding,
+  searchSimilar,
+  buildEmbeddingText,
+  type SimilarResult,
+} from "@/lib/embedding";
 import { ERROR_MESSAGES, mapAnthropicError } from "@/lib/error-messages";
 
 export const dynamic = "force-dynamic"
@@ -63,6 +77,63 @@ function rateLimit(ip: string): { ok: boolean; msg?: string } {
   return { ok: true };
 }
 
+/* ────────────────────────────────────────────────────────────
+ * Tier 3 RAG — 본인 히스토리 유사 분석 회수
+ *
+ * [정책]
+ * - userId 스코프: 다른 사용자 데이터 절대 노출 안 함 (프라이버시)
+ * - 유사도 임계값(0.7): 노이즈 차단. 0.7 미만은 사실상 무관한 분석으로 판단해 컨텍스트 제외
+ * - 최대 3건: prompt 부피와 generation 품질 균형
+ * - 콜드스타트(첫 분석) 시 자동으로 빈 결과 → 컨텍스트 미주입 → 분석 흐름 영향 없음
+ * ──────────────────────────────────────────────────────────── */
+const SIMILARITY_THRESHOLD = 0.7;
+const TIER3_TOP_K = 3;
+
+function formatTier3Context(similar: SimilarResult[]): string {
+  const valid = similar.filter(s => s.similarity >= SIMILARITY_THRESHOLD).slice(0, TIER3_TOP_K);
+  if (valid.length === 0) return "";
+
+  const lines = valid.map((s, i) => {
+    const rj = (s.result_json ?? {}) as Record<string, unknown>;
+    const rawComment =
+      (rj.overall_comment as string | undefined) ||
+      (rj.routine_comment as string | undefined) ||
+      (rj.summary as string | undefined) ||
+      "";
+    const comment = String(rawComment).replace(/\s+/g, " ").trim().substring(0, 120);
+    const concerns = s.concerns.length > 0 ? s.concerns.join(", ") : "없음";
+    const daysAgo = Math.floor((Date.now() - new Date(s.created_at).getTime()) / 86400000);
+    return `#${i + 1} [유사도 ${s.similarity.toFixed(2)}, ${daysAgo}일 전] 점수 ${s.score}/100 · 우려: ${concerns}${comment ? ` · 코멘트: "${comment}"` : ""}`;
+  });
+
+  return [
+    "",
+    "",
+    "[Tier 3 — 본 사용자의 유사 분석 기록]",
+    "이 사용자가 과거에 유사한 성분 조합을 분석한 적이 있어요. 일관된 추천을 위한 참고용이며,",
+    "현재 분석은 새 입력 기준으로 독립 판단하세요. (과거 점수에 끌려가지 마세요.)",
+    ...lines,
+  ].join("\n");
+}
+
+async function getTier3Context(
+  userId: string | null,
+  ingredientNames: string[],
+  concerns: string[],
+): Promise<string> {
+  if (!userId || ingredientNames.length === 0) return "";
+  try {
+    const queryText = buildEmbeddingText(ingredientNames.join(", "), concerns, 0);
+    const embedding = await generateEmbedding(queryText);
+    const similar = await searchSimilar(embedding, userId, 5);
+    return formatTier3Context(similar);
+  } catch (err) {
+    // 외부 API 장애가 분석을 막지 않도록 격리. Tier 1·2만으로도 분석은 동작.
+    console.warn("[analyze] Tier 3 retrieval skipped:", err instanceof Error ? err.message : err);
+    return "";
+  }
+}
+
 export async function POST(req: NextRequest) {
   const ip = req.headers.get("x-forwarded-for")?.split(",")[0]?.trim() || "unknown";
   const limit = rateLimit(ip);
@@ -104,12 +175,37 @@ export async function POST(req: NextRequest) {
     if (matches) names = [...new Set(matches)].slice(0, 5);
   }
 
-  /* MFDS 컨텍스트 사전 조회.
-   * 주의: Claude 호출은 MFDS 결과가 prompt에 들어가야 하므로 진정한 병렬은 불가능.
-   *      대신 실패 시 빈 문자열로 fallback해서 분석은 계속 진행되도록 함
-   *      (외부 API 장애가 전체 분석을 막지 않도록 격리). */
+  /* concerns도 함께 추출 — Tier 3 임베딩 텍스트가 저장 시점(buildEmbeddingText)과
+   * 같은 형식이어야 동일 벡터 공간에서 의미 있는 유사도가 나옴. */
+  let concerns: string[] = [];
+  const concernsMatch = user.match(/Concerns?:\s*([^\n]+)/i);
+  if (concernsMatch && concernsMatch[1]) {
+    concerns = concernsMatch[1]
+      .split(",")
+      .map(s => s.trim())
+      .filter(s => s.length > 0 && s.toLowerCase() !== "none");
+  }
+
+  /* Tier 3 RAG는 로그인 사용자에 한해 본인 히스토리에서 유사 분석을 회수해 prompt에 결합.
+   * 비로그인은 클라이언트가 차단하지만(CLAUDE.md §5.1), 서버 라우트 자체는 인증을 강제하지
+   * 않으므로 session이 없으면 Tier 3만 자동 skip. */
+  const session = await auth();
+  const userId = session?.user?.id ?? null;
+
+  /* Tier 2(MFDS) + Tier 3(pgvector) 병렬 retrieval.
+   * 두 외부 의존성은 서로 독립적이라 동시에 fetch해 latency를 최소화.
+   * 어느 쪽이든 실패해도 빈 문자열로 fallback해서 분석은 계속 진행
+   * (Tier 1 자체 DB는 클라이언트에서 이미 prompt에 합성되어 들어옴).
+   *
+   * Tier 3는 "성분 분석" 플로우에서만 동작. 다이어리 팁 같은 다른 사용처도
+   * /api/analyze를 공유하므로, "Ingredients:" 마커가 있는 본격 분석 입력에만 한정해
+   * 무관한 컨텍스트 오염을 막음. */
+  const isAnalysisFlow = /Ingredients?:/i.test(user);
   const mfdsPromise = names.length > 0
     ? getMfdsContext(names).catch(() => "")
+    : Promise.resolve("");
+  const tier3Promise = isAnalysisFlow
+    ? getTier3Context(userId, names, concerns)
     : Promise.resolve("");
 
   const reqHeaders = {
@@ -118,7 +214,7 @@ export async function POST(req: NextRequest) {
     "anthropic-version": "2023-06-01",
   };
 
-  const mfdsContext = await mfdsPromise;
+  const [mfdsContext, tier3Context] = await Promise.all([mfdsPromise, tier3Promise]);
 
   /* 최대 3회 시도(초기 1회 + 재시도 2회) · 500/429에만 재시도.
    * 백오프는 지수(2^n초) + equal jitter 적용:
@@ -141,7 +237,7 @@ export async function POST(req: NextRequest) {
         max_tokens: 16000,
         system,
         stream: true,
-        messages: [{ role: "user", content: user + mfdsContext }],
+        messages: [{ role: "user", content: user + mfdsContext + tier3Context }],
       }),
     });
 

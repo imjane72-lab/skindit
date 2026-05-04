@@ -68,14 +68,16 @@
 | 자체 성분 DB | 주요 18개 트렌드 성분의 검증된 과학 데이터를 프롬프트에 직접 주입 |
 | 식약처(MFDS) API | 2만 개+ 화장품 원료성분 공공데이터 실시간 검증 |
 | jsonrepair | Claude 응답이 잘렸을 때 JSON 복구 |
-| OpenAI Embedding (`text-embedding-3-small`) | 분석 결과 임베딩 1536차원 생성 |
-| pgvector + HNSW | `analysis_history.embedding` 컬럼 + 코사인 유사도 인덱스 — 채팅 Tool에서 과거 분석 의미 검색 |
+| OpenAI Embedding (`text-embedding-3-small`) | 분석 결과·입력 쿼리 임베딩 1536차원 생성 |
+| pgvector + HNSW | `analysis_history.embedding` 컬럼 + 코사인 유사도(`<=>`) 인덱스 — 분석 시 본인 히스토리 회수 + 채팅 의미 검색 양쪽에서 재사용 |
 
-> **RAG 고도화 4가지 원칙**
-> 1. **이중 컨텍스트 주입** — 자체 큐레이션 DB(18개 핵심 성분) + 식약처 공공 API를 병렬 조회해 LLM 프롬프트에 결합
-> 2. **프롬프트 레벨 가드레일** — 시스템 프롬프트에 "주입된 데이터에 있는 내용만 사용, 추측·지어내기 금지" 규칙 명시
-> 3. **데이터 출처 명시** — MFDS API로 검증된 성분에 "✅ 식약처 등록 원료" 마커 부착해 컨텍스트 신뢰도 강화
-> 4. **No-Answer 전략** — 데이터에 없으면 추측 대신 "피부과 전문의와 상담해보세요"
+> **3-Tier RAG 파이프라인 — 분석 시점 병렬 retrieval**
+> 1. **Tier 1 — 자체 큐레이션 성분 DB**: 18개 트렌드 성분의 작용 기전·시너지·주의 콤보를 직접 큐레이션. 클라이언트에서 `getIngredientContext()`로 prompt에 합성 (API 호출 0회, 0ms)
+> 2. **Tier 2 — 식약처 MFDS 공공 API**: 입력 성분의 식약처 등록 여부·용도를 실시간 조회. 검증된 성분에 "✅ 식약처 등록 원료" 마커를 붙여 prompt에 주입
+> 3. **Tier 3 — pgvector 본인 히스토리 의미 검색**: 입력 성분+고민을 OpenAI `text-embedding-3-small`(1536d)로 임베딩 → `userId` 스코프에서 코사인 유사도 ≥0.7인 top-3 회수 → 과거 분석의 점수·우려·코멘트를 prompt에 합성
+> 4. **병렬 retrieval**: Tier 2와 Tier 3을 `Promise.all`로 동시 실행 → 직렬 대비 ~300ms 단축
+> 5. **프롬프트 레벨 가드레일 + No-Answer**: 시스템 프롬프트에 "주입된 데이터만 사용, 추측·지어내기 금지" + "데이터에 없으면 피부과 전문의 상담 안내"
+> 6. **Graceful degradation**: 외부 API 장애 시 빈 문자열 fallback → 남은 Tier만으로도 분석 동작 (콜드스타트·신규 사용자도 동일)
 
 ### Infra & DevOps
 | 기술 | 용도 |
@@ -123,9 +125,9 @@ flowchart LR
     API <==> EXT
 ```
 
-### 3-2. `/api/analyze` 내부 — Agentic RAG 파이프라인
+### 3-2. `/api/analyze` 내부 — 3-Tier RAG 파이프라인
 
-분석 요청이 들어오면 **자체 성분 DB와 식약처 API를 병렬 조회**해서 검증된 컨텍스트를 만들고, Claude에게 "이 안에서만 답해라"라는 가드레일을 걸어 보냅니다.
+분석 요청이 들어오면 **자체 큐레이션 DB · 식약처 공공 API · 본인 분석 히스토리(pgvector)** 세 출처를 병렬 retrieval해서 검증된 컨텍스트를 만들고, Claude에게 "이 안에서만 답해라"라는 가드레일을 걸어 보냅니다. Tier 1은 클라이언트에서 정적으로 합성되고, Tier 2와 Tier 3은 서버에서 `Promise.all`로 동시 실행됩니다.
 
 ```mermaid
 flowchart LR
@@ -136,19 +138,24 @@ flowchart LR
 
     IN["사용자 입력<br/>(전성분 · OCR · 올리브영)<br/>+ 피부 프로필"]:::input
 
-    subgraph PARALLEL["⚡ 병렬 조회"]
-        SELF[("자체 성분 DB<br/>18개 트렌드 성분")]:::src
-        MFDS[("식약처 MFDS API<br/>2만+ 공공데이터")]:::src
+    T1[("Tier 1<br/>자체 큐레이션 DB<br/>18개 트렌드 성분<br/>(클라이언트 합성)")]:::src
+
+    subgraph SERVER["⚡ Promise.all — Tier 2·3 병렬 retrieval"]
+        T2[("Tier 2<br/>식약처 MFDS API<br/>2만+ 공공데이터")]:::src
+        T3[("Tier 3<br/>pgvector + OpenAI Embedding<br/>본인 히스토리 cosine top-3<br/>(userId 스코프, ≥0.7)")]:::src
     end
 
-    PROMPT["프롬프트 합성<br/>(검증 컨텍스트 + 가드레일)"]:::ai
-    LLM["Claude Haiku 4.5<br/>(재시도 3회 · 지수 백오프)"]:::ai
+    PROMPT["프롬프트 합성<br/>(Tier 1 + Tier 2 + Tier 3 + 가드레일)"]:::ai
+    LLM["Claude Haiku 4.5<br/>SSE 스트리밍 · 재시도 3회 · 지수 백오프"]:::ai
     PARSE["JSON 파싱<br/>실패 시 jsonrepair 복구"]:::ai
 
     OUT["분석 결과<br/>(점수 · 추천/주의 성분<br/>고민별 코멘트)"]:::out
+    SAVE["분석 저장 + waitUntil 임베딩 적재<br/>(다음 회수 대상)"]:::ai
 
-    IN --> SELF & MFDS
-    SELF & MFDS --> PROMPT --> LLM --> PARSE --> OUT
+    IN --> T1
+    IN --> T2
+    IN --> T3
+    T1 & T2 & T3 --> PROMPT --> LLM --> PARSE --> OUT --> SAVE
 ```
 
 > **핵심 포인트**
@@ -195,19 +202,25 @@ VerificationToken          — NextAuth 기본 (현재 미사용)
 | 루틴 궁합 | 2개+ 제품 | 충돌 감지 + 시너지 + 최적 사용 순서 |
 | 성분 비교 | A vs B | 공통/고유 성분 + 피부 타입별 추천 |
 
-**RAG 파이프라인:**
+**3-Tier RAG 파이프라인:**
 
 ```
-1. 입력 (text / OCR / 올리브영 검색결과)
+1. 입력 (text / OCR / 올리브영 검색결과) + 피부 프로필
         │
-2. 자체 성분 DB ─┐
-3. MFDS API     ─┴─ 병렬 조회
+2. Tier 1  자체 큐레이션 DB (18개 트렌드 성분, 클라이언트 합성, 0ms)
         │
-4. 프롬프트 조립 (피부 타입 + 검증 데이터 + AI 지시문)
+        ▼  Promise.all — 서버에서 동시 실행
+3. Tier 2  MFDS API           ─┐
+4. Tier 3  pgvector 본인 히스토리 ─┴─ 병렬 retrieval
+            (입력 임베딩 → cosine top-3 ≥0.7, userId 스코프)
         │
-5. Claude Haiku 호출 (max 3 자동 재시도, 지수 백오프)
+5. 프롬프트 합성 (Tier 1 + 2 + 3 + 시스템 가드레일)
         │
-6. JSON 파싱 → 실패 시 jsonrepair → 재시도 → 사용자 친화적 에러
+6. Claude Haiku 호출 (SSE 스트리밍, max 3 자동 재시도, 지수 백오프 + jitter)
+        │
+7. JSON 파싱 → 실패 시 jsonrepair 복구 → 사용자 친화적 에러
+        │
+8. 저장 + waitUntil 임베딩 적재 (다음 분석 회수 대상)
 ```
 
 ### 5-2. 사진 OCR (다국어)
@@ -222,11 +235,15 @@ Claude Vision API로 전성분표 사진 → 텍스트. `lang` 파라미터로 �
 ### 5-5. 피부 일지 + AI 월간 리포트
 매일 피부 상태/제품/트러블/식단을 기록하면, 5일+ 누적 시 AI가 패턴을 분석해 월간 리포트를 생성합니다.
 
-### 5-6. pgvector 기반 유사 분석 검색
-- **저장 시**: 분석이 완료되면 `OpenAI text-embedding-3-small`로 1536차원 임베딩을 생성해 `analysis_history.embedding` 컬럼에 저장 (fire-and-forget, 사용자 응답을 막지 않음).
-- **검색 시**: AI 채팅에서 사용자가 "예전에 비슷한 거 분석한 적 있어?" 같은 질문을 하면, Claude가 **Tool Use**로 `search_similar_analyses`를 호출 → 입력 텍스트를 임베딩으로 변환 → HNSW 인덱스 위에서 코사인 유사도(`<=>` 연산자)로 상위 N개 분석을 반환.
+### 5-6. pgvector — 두 사용처에서 같은 자산을 재사용
+하나의 임베딩 인덱스를 **분석 RAG의 Tier 3**와 **채팅 의미 검색**이 함께 소비합니다.
+
+- **저장 (적재)**: 분석이 완료되면 `OpenAI text-embedding-3-small`로 1536차원 임베딩을 생성해 `analysis_history.embedding`에 저장. `@vercel/functions`의 `waitUntil`로 응답 후 백그라운드 실행 (이전 fire-and-forget 패턴은 Vercel 인스턴스 종료로 38% 누락 발생 → waitUntil로 교체해 차단).
+- **회수 ① 분석 RAG의 Tier 3** (`/api/analyze`): 새 분석 요청 시 입력 성분+고민을 같은 모델로 임베딩 → `userId` 스코프에서 코사인 유사도(`<=>`) top-5 회수 → 임계값 0.7 이상의 top-3을 prompt에 합성. Tier 2(MFDS)와 `Promise.all`로 병렬.
+- **회수 ② 채팅 의미 검색** (`/api/chat/ai`): Claude가 Tool Use로 `search_similar_products`를 호출하면 같은 인덱스에서 유사 분석을 자연어로 회수.
+- **사용자별 격리**: SQL `WHERE user_id = $userId`로 강제 — 다른 사용자 분석은 결과 집합에 들어올 수 없음 (프라이버시).
 - **기존 데이터 백필**: 마이그레이션 이전 분석들은 `scripts/backfill-embeddings.ts`로 일괄 임베딩 생성.
-- **Prisma 한계 회피**: Prisma가 `vector` 타입을 지원하지 않아 raw SQL 마이그레이션 + `$queryRawUnsafe`로 직접 처리.
+- **Prisma 한계 회피**: Prisma가 `vector` 타입을 지원하지 않아 raw SQL 마이그레이션 + `$queryRawUnsafe`로 직접 처리. 인덱스는 HNSW(`vector_cosine_ops`)를 미리 만들어두고, 데이터 규모가 작은 현재는 옵티마이저가 시퀀셜 스캔을 선택 (정상 동작 — 수천 건 이상 누적 시 자동으로 인덱스 활용 전환).
 
 ---
 
@@ -323,7 +340,7 @@ skindit 웹은 이미 REST API가 있습니다. 그런데 **호출 주체가 다
 
 | 항목 | 방법 | 결과 |
 | --- | --- | --- |
-| API 병렬화 | MFDS API + AI 분석 순차 → 병렬 실행 | 1~2초 단축 |
+| Tier 2·3 병렬 retrieval | MFDS API + pgvector 회수를 `Promise.all`로 동시 실행 | ~300ms 단축 (직렬 대비) |
 | 프롬프트 압축 | ~22줄 → 3줄 (60% 압축) + MFDS 2초 타임아웃 | 2~3초 단축 |
 | 자체 성분 DB 캐싱 | 트렌딩 성분 8개 로컬 즉시 반환 | 외부 API 호출 0회 |
 | 올리브영 결과 캐싱 | `ProductCache` 영구 캐시 | 같은 제품 재검색 시 ScrapingBee 호출 0회 |
@@ -358,7 +375,7 @@ skindit 웹은 이미 REST API가 있습니다. 그런데 **호출 주체가 다
 
 ## 11. 배운 점
 
-1. **RAG가 만능이 아니라, "어떻게 RAG를 짜느냐"가 만능이다** — 이중 컨텍스트 주입 + 프롬프트 가드레일 + 데이터 출처 마커 + No-Answer 4가지가 같이 가야 효과가 났습니다.
+1. **RAG가 만능이 아니라, "어떻게 RAG를 짜느냐"가 만능이다** — Tier별로 다른 신뢰도 축(정확도/권위/개인화)을 분리해서 담당시키고, `Promise.all`로 병렬 retrieval해 latency를 흡수하고, 프롬프트 가드레일 + 데이터 출처 마커 + No-Answer 전략까지 같이 가야 효과가 났습니다.
 2. **AI가 만든 코드는 무조건 검증해야 한다** — Claude가 "식약처 미등록 성분"이라고 단정한 걸 실제 API로 확인했더니 등록되어 있었습니다. 도메인 지식이 필요한 영역에서 AI 제안 → 검증 → 수정 프로세스는 절대 빠질 수 없습니다.
 3. **외부 의존성은 갈아끼울 수 있게 추상화하라** — ScrapingBee → ScraperAPI → ScrapingBee로 갈아치우고 다시 돌릴 수 있었던 건 처음에 외부 API 레이어를 모듈로 분리해 둔 덕분이었습니다. **"롤백 가능한 결정을 빨리 한다"** 는 감각도 같이 배웠습니다.
 4. **AI를 위한 인터페이스는 사람을 위한 인터페이스와 다르다** — MCP를 짜면서 가장 크게 배운 건 "같은 데이터를 다른 방식으로 소비한다"는 감각입니다. 사람은 클릭하고, AI는 자연어로 호출합니다. 두 인터페이스가 같은 DB를 보지만 응답 포맷, 인증 방식, 보안 모델이 달라야 합니다.

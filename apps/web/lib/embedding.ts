@@ -66,7 +66,7 @@ export async function saveEmbedding(
   )
 }
 
-// ── 분석 저장 후 임베딩 생성 (fire-and-forget용) ──
+// ── 분석 저장 후 임베딩 생성 (호출 측에서 waitUntil로 감싸 백그라운드 실행) ──
 
 export async function generateAndSaveEmbedding(
   analysisId: string,
