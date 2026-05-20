@@ -116,7 +116,7 @@ export const INGREDIENT_DB: Record<string, IngredientInfo> = {
     bestFor: "노화, 주름, 탄력 저하, 전 피부 타입",
   },
 
-  // ── 주요 성분 (20+개) ──
+  // ── 주요 성분 (21개) ──
   panthenol: {
     name: "판테놀",
     nameEn: "Panthenol (Pro-Vitamin B5)",
