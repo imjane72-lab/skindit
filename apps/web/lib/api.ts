@@ -43,8 +43,8 @@ async function readAnthropicStream(
 
   const reader = res.body.getReader()
   const decoder = new TextDecoder()
-  let buffer = ""        // 청크 경계에서 잘린 SSE 이벤트를 임시 보관
-  let accumulated = ""   // 지금까지 받은 텍스트 전체
+  let buffer = "" // 청크 경계에서 잘린 SSE 이벤트를 임시 보관
+  let accumulated = "" // 지금까지 받은 텍스트 전체
   let errorMessage: string | undefined
 
   while (true) {
@@ -69,7 +69,10 @@ async function readAnthropicStream(
       try {
         const json = JSON.parse(payload)
         // 텍스트 토큰만 누적 (message_start, ping 등 제어 이벤트는 무시)
-        if (json.type === "content_block_delta" && json.delta?.type === "text_delta") {
+        if (
+          json.type === "content_block_delta" &&
+          json.delta?.type === "text_delta"
+        ) {
           accumulated += json.delta.text || ""
           onChunk?.(accumulated)
         } else if (json.type === "error") {
@@ -98,6 +101,43 @@ class JsonParseFailure extends Error {
   constructor(public readonly raw: string) {
     super("Failed to parse Claude JSON response")
   }
+}
+
+/**
+ * 잘리거나(truncated) 일부 깨진(malformed) Claude JSON 응답을 최대한 복구한다.
+ *
+ * [복구 단계]
+ *   1) 그대로 파싱
+ *   2) jsonrepair로 미닫힘 보강 후 파싱 (중첩 객체/배열 닫힘 누락 등)
+ *   3) 끝에서부터 닫힘 토큰(`}` `]` `"`) 위치를 후보로 잡아 조금씩 잘라가며 jsonrepair 재시도.
+ *      → max_tokens 한도로 응답 끝이 잘렸거나(truncation) 문자열 중간이 깨진 경우,
+ *        깨진 꼬리를 버리고 그 앞의 "가장 긴 유효 구간"만 살려낸다.
+ *        분석 JSON은 앞 필드(점수·코멘트·주요 성분)부터 채워지므로 꼬리를 버려도 핵심은 보존된다.
+ *
+ * 모든 단계 실패 시 throw → 호출부가 재시도/에러 메시지로 처리.
+ */
+function recoverJson(raw: string): ReturnType<typeof JSON.parse> {
+  try {
+    return JSON.parse(raw)
+  } catch {
+    /* 1단계 실패 → 2단계로 */
+  }
+  try {
+    return JSON.parse(jsonrepair(raw))
+  } catch {
+    /* 2단계 실패 → 3단계로 */
+  }
+  // 3단계: 끝에서부터 닫힘 토큰을 후보로 잘라가며 복구 시도 (가장 긴 유효 구간 우선)
+  for (let end = raw.length - 1; end > 50; end--) {
+    const ch = raw[end]
+    if (ch !== "}" && ch !== "]" && ch !== '"') continue
+    try {
+      return JSON.parse(jsonrepair(raw.slice(0, end + 1)))
+    } catch {
+      /* 이 후보 실패 → 더 앞쪽 후보로 */
+    }
+  }
+  throw new Error("Unrecoverable JSON after repair attempts")
 }
 
 /**
@@ -145,27 +185,25 @@ export async function callAI(
       const { text, errorMessage } = await readAnthropicStream(res, onChunk)
       if (errorMessage) throw new Error(errorMessage)
 
-      // Claude가 ```json 코드펜스로 감싸는 경우가 있어 제거 후 파싱
+      // Claude가 ```json 코드펜스로 감싸는 경우가 있어 제거 후 파싱.
+      // max_tokens 한도로 끝이 잘리거나(truncation) 문자열이 깨진 경우까지
+      // recoverJson이 단계적으로 복구 (마지막엔 유효 구간만 살림).
       const raw = text.replace(/```json|```/g, "").trim()
       try {
-        return JSON.parse(raw)
+        return recoverJson(raw)
       } catch {
-        // max_tokens에 걸려 truncated/malformed인 경우 jsonrepair로 복구 시도.
-        // 예: 마지막 array element 중간에서 끊긴 경우, 중첩 객체 닫힘 누락 등.
-        try {
-          const repaired = jsonrepair(raw)
-          return JSON.parse(repaired)
-        } catch {
-          // 재시도 가능하도록 마커 에러로 외부 catch에 위임
-          throw new JsonParseFailure(raw)
-        }
+        // 복구 단계까지 모두 실패 — 재시도 가능하도록 마커 에러로 외부 catch에 위임
+        throw new JsonParseFailure(raw)
       }
     } catch (e) {
       // 재시도 대상 — 네트워크 blip이거나 모델 응답이 깨진 경우
       const retryable = e instanceof TypeError || e instanceof JsonParseFailure
       if (attempt < RETRIES && retryable) {
         if (e instanceof JsonParseFailure) {
-          console.warn("[callAI] JSON parse failed, retrying. Raw:", e.raw.slice(0, 200))
+          console.warn(
+            "[callAI] JSON parse failed, retrying. Raw:",
+            e.raw.slice(0, 200)
+          )
         }
         await new Promise((r) => setTimeout(r, 800))
         continue
@@ -173,7 +211,10 @@ export async function callAI(
       // 재시도 끝까지 실패 — 사용자에겐 분류된 메시지로
       if (e instanceof TypeError) throw new Error(ERROR_MESSAGES.NETWORK)
       if (e instanceof JsonParseFailure) {
-        console.error("[callAI] Final JSON parse failure. Raw:", e.raw.slice(0, 500))
+        console.error(
+          "[callAI] Final JSON parse failure. Raw:",
+          e.raw.slice(0, 500)
+        )
         throw new Error(ERROR_MESSAGES.GENERIC)
       }
       throw e
