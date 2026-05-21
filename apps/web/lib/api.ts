@@ -47,6 +47,47 @@ async function readAnthropicStream(
   let accumulated = "" // 지금까지 받은 텍스트 전체
   let errorMessage: string | undefined
 
+  // 이미 \n\n로 분리된 "완전한" SSE 이벤트 블록 하나를 처리해 텍스트 델타를 누적.
+  // isFinal=true는 스트림 종료 후 buffer에 남은 마지막 조각을 flush하는 호출 (잘려 있을 수 있음).
+  const processEvent = (event: string, isFinal = false) => {
+    const dataLine = event
+      .split("\n")
+      .find((line) => line.startsWith("data: "))
+    if (!dataLine) return
+    const payload = dataLine.slice(6).trim()
+    if (!payload || payload === "[DONE]") return
+
+    try {
+      const json = JSON.parse(payload)
+      // 텍스트 토큰만 누적 (message_start, ping 등 제어 이벤트는 무시)
+      if (
+        json.type === "content_block_delta" &&
+        json.delta?.type === "text_delta"
+      ) {
+        accumulated += json.delta.text || ""
+        onChunk?.(accumulated)
+      } else if (json.type === "error") {
+        // 원본 영문 메시지가 사용자에게 노출되지 않도록 안전한 메시지로 치환.
+        // 주로 mid-stream overloaded_error 케이스. 원본은 디버깅용으로 콘솔에만.
+        console.error("[stream] Anthropic mid-stream error:", json.error)
+        errorMessage =
+          json.error?.type === "overloaded_error"
+            ? ERROR_MESSAGES.BUSY
+            : ERROR_MESSAGES.GENERIC
+      }
+    } catch {
+      // 완전한(\n\n로 닫힌) 이벤트인데도 파싱 실패 = 토큰 유실 후보.
+      // 조용히 버리면 누적 텍스트 "중간"이 비어 JSON 구조가 깨짐(분석 에러/점수0 원인) → 가시화.
+      // 단, isFinal flush 조각은 스트림이 잘려 끝난 정상 케이스라 무시.
+      if (!isFinal) {
+        console.warn(
+          "[stream] dropped un-parseable SSE event:",
+          payload.slice(0, 120)
+        )
+      }
+    }
+  }
+
   while (true) {
     const { done, value } = await reader.read()
     if (done) break
@@ -57,38 +98,13 @@ async function readAnthropicStream(
     // SSE 이벤트는 빈 줄(\n\n)로 구분 — 마지막 조각은 다음 청크와 합치기 위해 buffer로 되돌림
     const events = buffer.split("\n\n")
     buffer = events.pop() || ""
-
-    for (const event of events) {
-      const dataLine = event
-        .split("\n")
-        .find((line) => line.startsWith("data: "))
-      if (!dataLine) continue
-      const payload = dataLine.slice(6).trim()
-      if (!payload || payload === "[DONE]") continue
-
-      try {
-        const json = JSON.parse(payload)
-        // 텍스트 토큰만 누적 (message_start, ping 등 제어 이벤트는 무시)
-        if (
-          json.type === "content_block_delta" &&
-          json.delta?.type === "text_delta"
-        ) {
-          accumulated += json.delta.text || ""
-          onChunk?.(accumulated)
-        } else if (json.type === "error") {
-          // 원본 영문 메시지가 사용자에게 노출되지 않도록 안전한 메시지로 치환.
-          // 주로 mid-stream overloaded_error 케이스. 원본은 디버깅용으로 콘솔에만.
-          console.error("[stream] Anthropic mid-stream error:", json.error)
-          errorMessage =
-            json.error?.type === "overloaded_error"
-              ? ERROR_MESSAGES.BUSY
-              : ERROR_MESSAGES.GENERIC
-        }
-      } catch {
-        // SSE 청크 일부가 잘렸을 수 있음 — 다음 read에서 buffer와 합쳐짐
-      }
-    }
+    for (const event of events) processEvent(event)
   }
+
+  // 스트림이 \n\n 없이 끝나면 마지막 텍스트 델타가 buffer에 남아 유실될 수 있음 → flush.
+  // decoder.decode()(인자 없음)로 미완성 멀티바이트 잔여분도 마저 비움.
+  buffer += decoder.decode()
+  if (buffer.trim()) processEvent(buffer, true)
 
   return { text: accumulated, errorMessage }
 }
@@ -200,9 +216,10 @@ export async function callAI(
       const retryable = e instanceof TypeError || e instanceof JsonParseFailure
       if (attempt < RETRIES && retryable) {
         if (e instanceof JsonParseFailure) {
+          // 진단용: 잘림(truncation)이면 recoverJson이 복구하므로 여기까지 온 건 "중간 깨짐"
+          // 신호. 어디서 깨졌는지 보려면 전체 raw가 필요해 slice 없이 통째로 남긴다.
           console.warn(
-            "[callAI] JSON parse failed, retrying. Raw:",
-            e.raw.slice(0, 200)
+            `[callAI] JSON parse failed (attempt ${attempt}), retrying. length=${e.raw.length}\n--- RAW START ---\n${e.raw}\n--- RAW END ---`
           )
         }
         await new Promise((r) => setTimeout(r, 800))
@@ -211,9 +228,9 @@ export async function callAI(
       // 재시도 끝까지 실패 — 사용자에겐 분류된 메시지로
       if (e instanceof TypeError) throw new Error(ERROR_MESSAGES.NETWORK)
       if (e instanceof JsonParseFailure) {
+        // 재시도까지 실패 — 전체 raw + 길이를 통째로 남겨 깨진 지점을 정확히 특정.
         console.error(
-          "[callAI] Final JSON parse failure. Raw:",
-          e.raw.slice(0, 500)
+          `[callAI] Final JSON parse failure. length=${e.raw.length}\n--- FULL RAW START ---\n${e.raw}\n--- FULL RAW END ---`
         )
         throw new Error(ERROR_MESSAGES.GENERIC)
       }
