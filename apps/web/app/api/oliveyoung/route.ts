@@ -113,51 +113,100 @@ async function scrapeHtml(
   throw new Error(lastError)
 }
 
+type ProductCard = { url: string; name: string; brand: string }
+
+const stripTags = (s: string) =>
+  s
+    .replace(/<[^>]+>/g, "")
+    .replace(/&amp;/g, "&")
+    .replace(/\s+/g, " ")
+    .trim()
+
 /**
- * 검색 결과 HTML에서 첫 번째 제품 카드 정보를 추출합니다.
- * 정규식 기반: 올리브영의 a.prd_thumb 클래스와 인접한 .prd_name / .tx_brand를 찾음.
+ * 검색 결과 HTML에서 "모든" 제품 카드를 추출합니다.
+ *
+ * 올리브영 마크업(검증된 실제 구조):
+ *   <li class="... li_result"> <div class="prd_info">
+ *     <a class="prd_thumb" href=".../getGoodsDetail.do?goodsNo=...">  ← 상세 URL
+ *     <div class="prd_name"><a ...>
+ *       <span class="tx_brand">메디힐</span>            ← 브랜드
+ *       <p class="tx_name">... 제품명 ...</p>            ← 제품명 (여기에 있음!)
+ *
+ * (이전 버그: 이름을 prd_name 래퍼에서 찾아 첫 자식 태그에서 끊겨 브랜드만 잡히거나
+ *  빈 값이 됐음 → 실제 이름은 p.tx_name. 또 첫 카드만 봐서 인기순 1위에 끌려갔음.)
  */
-function extractFirstProduct(html: string): {
-  url: string
-  name: string
-  brand: string
-} | null {
-  // a.prd_thumb 첫 번째 등장 위치 찾기
-  const thumbMatch = html.match(
-    /<a[^>]*class="[^"]*prd_thumb[^"]*"[^>]*href="([^"]+)"/i
-  )
-  if (!thumbMatch || !thumbMatch[1]) return null
+function extractProducts(html: string): ProductCard[] {
+  const cards = html.split(/<li class="[^"]*li_result[^"]*">/i).slice(1)
+  const products: ProductCard[] = []
+  for (const card of cards) {
+    const hrefMatch = card.match(
+      /<a[^>]*class="[^"]*prd_thumb[^"]*"[^>]*href="([^"]+)"/i
+    )
+    if (!hrefMatch?.[1]) continue
+    let url = hrefMatch[1].replace(/&amp;/g, "&")
+    if (url.startsWith("/")) url = "https://www.oliveyoung.co.kr" + url
+    else if (!url.startsWith("http"))
+      url = "https://www.oliveyoung.co.kr/store/" + url
 
-  let url = thumbMatch[1]
-  // 상대 경로 → 절대 경로 보정
-  if (url.startsWith("/")) url = "https://www.oliveyoung.co.kr" + url
-  else if (!url.startsWith("http")) {
-    url = "https://www.oliveyoung.co.kr/store/" + url
+    const nameMatch = card.match(/class="tx_name"[^>]*>([\s\S]*?)<\/p>/i)
+    const brandMatch = card.match(/class="tx_brand"[^>]*>([\s\S]*?)<\/span>/i)
+    products.push({
+      url,
+      name: nameMatch?.[1] ? stripTags(nameMatch[1]) : "",
+      brand: brandMatch?.[1] ? stripTags(brandMatch[1]) : "",
+    })
   }
+  return products
+}
 
-  // 이름/브랜드는 같은 카드(li 블록) 내에서 찾음 — 가장 가까운 매칭
-  const cardScope = html.slice(
-    Math.max(0, thumbMatch.index! - 1500),
-    thumbMatch.index! + 1500
-  )
-  const nameMatch = cardScope.match(
-    /<[^>]*class="[^"]*prd_name[^"]*"[^>]*>([\s\S]*?)<\//i
-  )
-  const brandMatch = cardScope.match(
-    /<[^>]*class="[^"]*tx_brand[^"]*"[^>]*>([\s\S]*?)<\//i
-  )
+/**
+ * 제품명을 비교용 토큰으로 정규화. 프로모션 노이즈([증정], 용량, 기획/단품 등)를 제거해
+ * 본질 토큰만 남깁니다. (한 글자 토큰은 노이즈라 제외)
+ */
+function tokenizeName(s: string): string[] {
+  return s
+    .replace(/\[[^\]]*\]/g, " ") // [KBO ... 증정], [산뜻촉촉 선크림] 등 대괄호 프로모션
+    .replace(/\d+\s*\+\s*\d+\s*(ml|g)?/gi, " ") // 50+50g, 40+40ml
+    .replace(/\d+(\.\d+)?\s*(ml|g|매|개|호|팩)\b/gi, " ") // 용량
+    .replace(/기획|단품|증정|세트|리필|본품|한정|랜덤/g, " ")
+    .toLowerCase()
+    .split(/[\s,/]+/)
+    .filter((t) => t.length >= 2)
+}
 
-  const stripTags = (s: string) =>
-    s
-      .replace(/<[^>]+>/g, "")
-      .replace(/\s+/g, " ")
-      .trim()
+/**
+ * 검색어와 가장 잘 맞는 제품을 고릅니다.
+ *
+ * 올리브영 검색은 "인기순"이라 첫 결과가 의도와 다를 수 있음
+ * (예: "흔적 리페어 세럼" 검색 → 더 잘 팔리는 "수분 선 세럼"이 1위).
+ * 점수 = (검색어 토큰 중 제품명에 포함된 수) − (제품명에만 있는 잉여 토큰 수 × 0.5)
+ *        − (검색 순위 × 0.01, 동점 시 위쪽 우선)
+ * → 검색어를 다 포함하면서 군더더기가 적은 제품이 최상위.
+ *
+ * 이름이 하나도 안 잡히면(마크업 변경 등) 첫 카드로 폴백해 검색 자체는 동작 유지.
+ */
+function pickBestProduct(
+  products: ProductCard[],
+  keyword: string
+): ProductCard | null {
+  if (products.length === 0) return null
+  const named = products.filter((p) => p.name.length > 0)
+  if (named.length === 0) return products[0] ?? null
 
-  return {
-    url,
-    name: nameMatch?.[1] ? stripTags(nameMatch[1]) : "",
-    brand: brandMatch?.[1] ? stripTags(brandMatch[1]) : "",
-  }
+  const qTokens = tokenizeName(keyword)
+  let best: ProductCard = named[0]!
+  let bestScore = -Infinity
+  named.forEach((p, i) => {
+    const nTokens = tokenizeName(`${p.brand} ${p.name}`)
+    const matched = qTokens.filter((t) => nTokens.includes(t)).length
+    const extra = nTokens.filter((t) => !qTokens.includes(t)).length
+    const score = matched - extra * 0.5 - i * 0.01
+    if (score > bestScore) {
+      bestScore = score
+      best = p
+    }
+  })
+  return best
 }
 
 /**
@@ -247,8 +296,11 @@ export async function POST(req: NextRequest) {
     )}`
     const searchHtml = await scrapeHtml(searchUrl, apiKey, { premiumProxy: false })
 
-    // ── 2단계: 첫 번째 제품 카드 추출 ──
-    const productInfo = extractFirstProduct(searchHtml)
+    // ── 2단계: 검색어와 가장 잘 맞는 제품 선택 ──
+    // 올리브영은 "인기순" 정렬이라 첫 결과 ≠ 의도한 제품일 수 있어, 모든 카드에서
+    // 검색어와 토큰 매칭이 가장 높은 제품을 고른다. (무조건 첫 결과 픽 → 오선택 방지)
+    const products = extractProducts(searchHtml)
+    const productInfo = pickBestProduct(products, keyword.trim())
     if (!productInfo) {
       return NextResponse.json(
         { error: `"${keyword}" 검색 결과가 없습니다.` },
