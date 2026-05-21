@@ -29,7 +29,8 @@ export function useCompareForm(lang: string) {
     try {
       const data = await searchOliveyoung(query)
       if (!data.error && data.ingredients) {
-        const resolvedName = (data.productName || query).trim()
+        // 표시 제품명은 사용자 검색어 사용 (올리브영 원본명의 프로모션 군더더기 회피)
+        const resolvedName = query
         if (target === "A") {
           setCompareA(data.ingredients)
           if (!compareNameA) setCompareNameA(resolvedName)

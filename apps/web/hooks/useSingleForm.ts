@@ -27,9 +27,10 @@ export function useSingleForm(lang: string) {
         setOyError(data.error)
       } else if (data.ingredients) {
         setIngs(data.ingredients)
-        // API가 크롤링해온 실제 제품명을 우선 사용 (예: "웰라쥬 리얼 히알루로닉 블루 100 앰플").
-        // 없으면 사용자가 입력한 검색어로 폴백.
-        const resolvedName = (data.productName || oyQuery).trim()
+        // 표시 제품명은 "사용자가 입력한 검색어"를 사용한다.
+        // 올리브영 원본명은 "[KBO 증정] ... 40+40ml 기획"처럼 프로모션 군더더기가 붙어
+        // 지저분하므로, 헤더·히스토리에는 사용자가 친 깔끔한 이름을 노출한다.
+        const resolvedName = oyQuery.trim()
         setProductName(resolvedName)
         setOySuccess(
           lang === "ko" ? "✅ 성분을 불러왔어요" : "✅ Ingredients loaded"
