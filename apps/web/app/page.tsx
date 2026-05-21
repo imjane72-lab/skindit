@@ -30,6 +30,7 @@ import {
   singleSystemPrompt,
   routineSystemPrompt,
   compareSystemPrompt,
+  buildProfileContext,
 } from "@/lib/analysis-prompts"
 import { useSingleForm } from "@/hooks/useSingleForm"
 import { useRoutineForm } from "@/hooks/useRoutineForm"
@@ -159,6 +160,23 @@ export default function Page() {
     }
   }
 
+  // 로그인 사용자에 한해 분석 기록을 비동기 저장하고 응답 id를 historyId에 보관.
+  // 비로그인이면 historyId만 초기화하고 전송하지 않는다. (단일/루틴/비교 분석의 공통 로직)
+  const postHistory = (body: Record<string, unknown>) => {
+    setHistoryId(null)
+    if (status !== "authenticated") return
+    fetch("/api/history", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    })
+      .then((r) => r.json())
+      .then((d) => {
+        if (d.id) setHistoryId(d.id)
+      })
+      .catch(() => {})
+  }
+
   // 에러 시 입력 데이터 유지한 채 setup으로 돌아가기
   const retry = () => {
     setPhase("setup")
@@ -190,19 +208,17 @@ export default function Page() {
     setPhase("loading")
     setStreamingPreview("")
     const sys = compareSystemPrompt(useLang)
-    const skinContext =
-      profileSkinTypes.length > 0
-        ? `\n⚠️ 이 사용자의 피부 타입: ${profileSkinTypes.join(", ")} — 이 피부 타입에 더 맞는 제품을 추천해주세요!`
-        : ""
-    const noteContext = profileNote
-      ? `\n⚠️ 사용자 메모 (꼭 반영): ${profileNote}`
-      : ""
+    const profileCtx = buildProfileContext(
+      profileSkinTypes,
+      profileNote,
+      "이 피부 타입에 더 맞는 제품을 추천해주세요!"
+    )
     const nameA = compareNameA || "제품 1"
     const nameB = compareNameB || "제품 2"
     try {
       const raw = await callAI(
         sys,
-        `${nameA} 성분:\n${textA}\n\n${nameB} 성분:\n${textB}${skinContext}${noteContext}${getIngredientContext([...textA.split(","), ...textB.split(",")].map((s) => s.trim()).filter(Boolean))}\n\n※ A/B 대신 "${nameA}", "${nameB}" 이름으로 대답해주세요.`,
+        `${nameA} 성분:\n${textA}\n\n${nameB} 성분:\n${textB}${profileCtx}${getIngredientContext([...textA.split(","), ...textB.split(",")].map((s) => s.trim()).filter(Boolean))}\n\n※ A/B 대신 "${nameA}", "${nameB}" 이름으로 대답해주세요.`,
         (partial) => setStreamingPreview(partial)
       )
       sanitizeAnalysisResult(raw)
@@ -210,31 +226,19 @@ export default function Page() {
       setCRes(enriched)
       saveResultState("compare", null, null, enriched)
       // 분석 기록 저장
-      setHistoryId(null)
-      if (status === "authenticated") {
-        fetch("/api/history", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            type: "SINGLE",
-            ingredients: `[비교] [${nameA}]: ${textA.substring(0, 80)}... / [${nameB}]: ${textB.substring(0, 80)}...`,
-            concerns: [],
-            score: 0,
-            resultJson: {
-              ...raw,
-              type: "compare",
-              compareNameA: nameA,
-              compareNameB: nameB,
-            },
-            lang: useLang,
-          }),
-        })
-          .then((r) => r.json())
-          .then((d) => {
-            if (d.id) setHistoryId(d.id)
-          })
-          .catch(() => {})
-      }
+      postHistory({
+        type: "SINGLE",
+        ingredients: `[비교] [${nameA}]: ${textA.substring(0, 80)}... / [${nameB}]: ${textB.substring(0, 80)}...`,
+        concerns: [],
+        score: 0,
+        resultJson: {
+          ...raw,
+          type: "compare",
+          compareNameA: nameA,
+          compareNameB: nameB,
+        },
+        lang: useLang,
+      })
     } catch (err) {
       const msg = err instanceof Error ? err.message : ""
       const errRes = {
@@ -266,17 +270,15 @@ export default function Page() {
       .map((c) => (c ? tl(useLang, c.ko, c.en) : ""))
       .join(", ")
     const sys = singleSystemPrompt(useLang)
-    const skinContext =
-      profileSkinTypes.length > 0
-        ? `\n⚠️ 이 사용자의 피부 타입: ${profileSkinTypes.join(", ")} — 이 피부 타입 기준으로 분석해주세요! 예: 민감성이면 자극 성분 더 엄격하게, 지성이면 유분 많은 성분 주의`
-        : ""
-    const noteContext = profileNote
-      ? `\n⚠️ 사용자 메모 (꼭 반영): ${profileNote}`
-      : ""
+    const profileCtx = buildProfileContext(
+      profileSkinTypes,
+      profileNote,
+      "이 피부 타입 기준으로 분석해주세요! 예: 민감성이면 자극 성분 더 엄격하게, 지성이면 유분 많은 성분 주의"
+    )
     try {
       const raw = await callAI(
         sys,
-        `Concerns:${cl || "none"}${skinContext}${noteContext}\nIngredients:\n${ingredientText}${getIngredientContext(
+        `Concerns:${cl || "none"}${profileCtx}\nIngredients:\n${ingredientText}${getIngredientContext(
           ingredientText
             .split(",")
             .map((s) => s.trim())
@@ -290,28 +292,16 @@ export default function Page() {
       setSRes(enriched)
       saveResultState("single", enriched, null, null)
       // 로그인 시 히스토리 저장
-      setHistoryId(null)
-      if (status === "authenticated") {
-        fetch("/api/history", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            type: "SINGLE",
-            ingredients: productName
-              ? `[${productName}] ${ingredientText}`
-              : ingredientText,
-            concerns: concernIds,
-            score: raw.overall_score || 0,
-            resultJson: { ...raw, productName: productName || undefined },
-            lang: useLang,
-          }),
-        })
-          .then((r) => r.json())
-          .then((d) => {
-            if (d.id) setHistoryId(d.id)
-          })
-          .catch(() => {})
-      }
+      postHistory({
+        type: "SINGLE",
+        ingredients: productName
+          ? `[${productName}] ${ingredientText}`
+          : ingredientText,
+        concerns: concernIds,
+        score: raw.overall_score || 0,
+        resultJson: { ...raw, productName: productName || undefined },
+        lang: useLang,
+      })
     } catch (err) {
       const msg = err instanceof Error ? err.message : ""
       setSRes({
@@ -332,17 +322,15 @@ export default function Page() {
       .map((p, i) => `[${p.name || `Product${i + 1}`}]: ${p.ingredients}`)
       .join("\n\n")
     const sys = routineSystemPrompt(useLang)
-    const skinContext =
-      profileSkinTypes.length > 0
-        ? `\n⚠️ 이 사용자의 피부 타입: ${profileSkinTypes.join(", ")} — 이 피부 타입 기준으로 분석!`
-        : ""
-    const noteContext = profileNote
-      ? `\n⚠️ 사용자 메모 (꼭 반영): ${profileNote}`
-      : ""
+    const profileCtx = buildProfileContext(
+      profileSkinTypes,
+      profileNote,
+      "이 피부 타입 기준으로 분석!"
+    )
     try {
       const raw = await callAI(
         sys,
-        `${filled.length} product routine:${skinContext}${noteContext}\n\n${list}${getIngredientContext(
+        `${filled.length} product routine:${profileCtx}\n\n${list}${getIngredientContext(
           filled.flatMap((p) =>
             p.ingredients
               .split(",")
@@ -360,26 +348,14 @@ export default function Page() {
       setRRes(enriched)
       saveResultState("routine", null, enriched, null)
       // 로그인 시 히스토리 저장
-      setHistoryId(null)
-      if (status === "authenticated") {
-        fetch("/api/history", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            type: "ROUTINE",
-            ingredients: list,
-            concerns: [],
-            score: raw.routine_score || 0,
-            resultJson: raw,
-            lang: useLang,
-          }),
-        })
-          .then((r) => r.json())
-          .then((d) => {
-            if (d.id) setHistoryId(d.id)
-          })
-          .catch(() => {})
-      }
+      postHistory({
+        type: "ROUTINE",
+        ingredients: list,
+        concerns: [],
+        score: raw.routine_score || 0,
+        resultJson: raw,
+        lang: useLang,
+      })
     } catch (err) {
       const msg = err instanceof Error ? err.message : ""
       setRRes({

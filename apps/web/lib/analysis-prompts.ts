@@ -12,6 +12,31 @@
 /** 세 분석이 공유하는 말투 규칙 (원본에서 verbatim 추출) */
 const TONE = `말투: 모든 문장 반드시 "~요", "~에요", "~어요", "~거예요", "~세요" 종결어미로 끝맺기. 반말(~야, ~네, ~다, ~해, ~지, ~군, ~구나, ~거든) 절대 금지. 친한 언니가 부드럽게 조언하는 톤.`
 
+/**
+ * 로그인 사용자의 피부 프로필을 분석 프롬프트용 컨텍스트 문자열로 변환한다.
+ *
+ * single/routine/compare 세 분석이 동일한 골격(피부 타입 강조 줄 + 사용자 메모 줄)을 공유하되,
+ * 피부 타입 뒤에 붙는 지시문(instruction)만 분석 종류마다 달라 인자로 받는다.
+ *   - single  → "이 피부 타입 기준으로 분석해주세요! 예: 민감성이면 ..."
+ *   - routine → "이 피부 타입 기준으로 분석!"
+ *   - compare → "이 피부 타입에 더 맞는 제품을 추천해주세요!"
+ *
+ * ⚠️ 반환 문자열은 LLM 입력에 직접 들어간다. 원본(page.tsx)의 skinContext + noteContext를
+ *    순서·문구 그대로 합친 것으로(verbatim), 두 조각의 순서나 문구가 바뀌면 출력이 달라질 수 있으니 주의.
+ */
+export function buildProfileContext(
+  skinTypes: string[],
+  note: string,
+  instruction: string
+): string {
+  const skinContext =
+    skinTypes.length > 0
+      ? `\n⚠️ 이 사용자의 피부 타입: ${skinTypes.join(", ")} — ${instruction}`
+      : ""
+  const noteContext = note ? `\n⚠️ 사용자 메모 (꼭 반영): ${note}` : ""
+  return skinContext + noteContext
+}
+
 export function singleSystemPrompt(useLang: string): string {
   return `skindit 성분 분석. 친근한 존댓말로만 답변.
 ${TONE}
