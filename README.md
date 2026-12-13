@@ -24,16 +24,17 @@
 - **피부 일지 + AI 월간 리포트** — 5일 누적 시 패턴 분석
 - **pgvector 기반 유사 분석 검색** — OpenAI 임베딩 + HNSW 인덱스. 채팅에서 "비슷한 분석 있어?" 물으면 Claude가 Tool로 호출해 코사인 유사도로 검색
 - **MCP 서버** — Claude Desktop에서도 같은 서비스 사용 가능 (Tool 7 + Resource 1, 읽기 전용 stdio)
+- **사용자별 일일 AI 사용 제한** — 무료 서비스의 Claude API 비용 상한을 위해 분석 30회 / 채팅 50회 (KST 자정 초기화). 비관적 락(`SELECT … FOR UPDATE`)으로 동시 요청에도 한도를 정확히 보장
 
 ## 기술 스택 (요약)
 
 | 레이어 | 기술 |
 |--------|------|
 | Frontend | Next.js 16.1 (App Router), React 19.2, TypeScript 5.9, Tailwind CSS 4.1 |
-| Backend | Next.js API Routes (16개), Prisma 6, PostgreSQL 16 + **pgvector(HNSW)**, NextAuth v5 (DB 세션) |
+| Backend | Next.js API Routes (16개), Prisma 6, PostgreSQL 18 + **pgvector(HNSW)**, NextAuth v5 (DB 세션) |
 | AI / RAG | Claude Haiku 4.5 (분석/채팅/OCR/리포트), OpenAI text-embedding-3-small(1536d), 식약처 MFDS API + 자체 성분 DB 28개, jsonrepair 응답 복구 |
 | 외부 연동 | ScrapingBee (올리브영 크롤링 위임) |
-| Infra | Vercel(서울), AWS RDS(서울), Turborepo, pnpm workspaces |
+| Infra | Vercel(서울), Neon Serverless PostgreSQL(싱가포르), Turborepo, pnpm workspaces |
 | DevOps | Docker 멀티스테이지(deps → builder → runner), GitHub Actions CI, Swagger API 문서 |
 | MCP | `@modelcontextprotocol/sdk` (Stdio Transport), Tool 7 + Resource 1 |
 
@@ -55,6 +56,21 @@ skindit/
 └── .github/workflows/ci.yml   # Lint → Typecheck → Prisma migrate → Build → Docker 이미지 빌드
 ```
 
+## 사용량 제한과 동시성 (비관적 락)
+
+서비스는 무료지만 분석·채팅 1회마다 Claude API 비용이 발생합니다. 기존 IP 기반 메모리 카운터는 서버리스 인스턴스마다 카운트가 분리되고 IP만 바꾸면 우회되기 때문에, **DB에 사용 기록(`usage_logs`)을 남기고 사용자 단위로 하루 횟수를 제한**했습니다. ([`lib/usage-limit.ts`](apps/web/lib/usage-limit.ts))
+
+- **문제** — "오늘 사용 횟수 세기 → 한도 미만이면 기록"은 조회 후 쓰기(check-then-act)라, 같은 사용자의 요청이 동시에 오면 둘 다 한도 미만으로 판단해 한도를 넘깁니다.
+- **왜 낙관적 락이 아닌가** — 기존 행을 수정하지 않고 새 행을 INSERT하는 구조라 version 컬럼으로 충돌을 감지할 수 없습니다. 조건부 UPDATE도 "개수"를 저장한 행이 없어 쓸 수 없습니다.
+- **해결** — 트랜잭션 안에서 해당 사용자의 `users` 행을 `SELECT … FOR UPDATE`로 잠근 뒤 세기·기록을 수행합니다. 같은 사용자의 요청만 줄을 서고 다른 사용자끼리는 서로 막지 않으며, 락은 Claude 호출 전에 풀립니다. Claude 호출이 실패하면 차감을 되돌리고(refund), 락 대기가 길어지면 500 대신 429로 안내합니다.
+- **검증** — 같은 사용자 동시 100건(한도 30): 락이 없으면 88~92건 통과 → 비관적 락 적용 후 **정확히 30건** 통과.
+
+```bash
+docker compose up -d db
+pnpm --filter web exec prisma migrate deploy
+pnpm --filter web test:concurrency   # 로컬 DB(localhost)에서만 실행됨
+```
+
 ## 로컬 실행
 
 ```bash
@@ -74,7 +90,7 @@ docker compose up --build
 
 | 키 | 용도 |
 |---|---|
-| `DATABASE_URL` | PostgreSQL 연결 문자열 (SSL 권장) |
+| `DATABASE_URL` | PostgreSQL 연결 문자열 (운영: Neon pooled 주소, SSL 필수) |
 | `NEXTAUTH_SECRET` / `NEXTAUTH_URL` | NextAuth 세션 |
 | `ANTHROPIC_API_KEY` | Claude Haiku (분석/채팅/OCR/리포트) |
 | `MFDS_API_KEY` | 식약처 화장품 원료성분 공공 API |
