@@ -2,7 +2,7 @@
 
 > 사진 한 장으로 내 피부에 맞는 성분을 찾고, 같이 쓰면 안 되는 제품 조합을 미리 확인하는 AI 화장품 성분 분석 서비스
 
-[🌐 **서비스 바로가기**](https://skindit-web.vercel.app) · [📄 **포트폴리오 자세히 보기 →**](./PORTFOLIO.md) · [📝 **기술블로그 (velog)**](https://velog.io/@wisely/posts)
+[🌐 **서비스 바로가기**](https://skindit-web.vercel.app) · [📝 **기술블로그 (velog)**](https://velog.io/@wisely/posts)
 
 ---
 
@@ -32,13 +32,11 @@
 |--------|------|
 | Frontend | Next.js 16.1 (App Router), React 19.2, TypeScript 5.9, Tailwind CSS 4.1 |
 | Backend | Next.js API Routes (16개), Prisma 6, PostgreSQL 18 + **pgvector(HNSW)**, NextAuth v5 (DB 세션) |
-| AI / RAG | Claude Haiku 4.5 (분석/채팅/OCR/리포트), OpenAI text-embedding-3-small(1536d), 식약처 MFDS API + 자체 성분 DB 28개, jsonrepair 응답 복구 |
+| AI / RAG | Claude Haiku 4.5 (분석/채팅/OCR/리포트), OpenAI text-embedding-3-small(1536d), 식약처 MFDS API + 자체 성분 DB 29개, jsonrepair 응답 복구 |
 | 외부 연동 | ScrapingBee (올리브영 크롤링 위임) |
 | Infra | Vercel(서울), Neon Serverless PostgreSQL(싱가포르), Turborepo, pnpm workspaces |
 | DevOps | Docker 멀티스테이지(deps → builder → runner), GitHub Actions CI, Swagger API 문서 |
 | MCP | `@modelcontextprotocol/sdk` (Stdio Transport), Tool 7 + Resource 1 |
-
-자세한 아키텍처 다이어그램, 의사결정 배경, 트러블슈팅 STAR 정리는 [**PORTFOLIO.md**](./PORTFOLIO.md)에 있습니다.
 
 ## 모노레포 구조
 
@@ -101,7 +99,6 @@ docker compose up --build
 
 ## 문서
 
-- 📄 **[포트폴리오 (면접관용 상세)](./PORTFOLIO.md)** — 아키텍처, 의사결정, 트러블슈팅 STAR 정리
 - 📝 **[기술블로그 (velog)](https://velog.io/@wisely/posts)** — 회고와 학습 노트
 
 ---
