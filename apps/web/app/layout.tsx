@@ -1,4 +1,4 @@
-import { Plus_Jakarta_Sans, Playfair_Display } from "next/font/google"
+import localFont from "next/font/local"
 import Providers from "@/components/providers"
 import "./globals.css"
 
@@ -12,19 +12,23 @@ export const metadata = {
   },
 }
 
-const jakarta = Plus_Jakarta_Sans({
-  subsets: ["latin"],
-  weight: ["400", "500", "600", "700", "800"],
+// 폰트 파일을 저장소에 포함(next/font/local)해 빌드 시 Google Fonts 다운로드에 의존하지 않음.
+// 파일은 Google Fonts의 latin 서브셋 가변 폰트(woff2), 라이선스는 fonts/OFL-*.txt (SIL OFL 1.1).
+const jakarta = localFont({
+  src: [{ path: "./fonts/PlusJakartaSans-latin.woff2", weight: "400 800", style: "normal" }],
   variable: "--font-dp",
   display: "swap",
+  fallback: ["sans-serif"],
 })
 
-const playfair = Playfair_Display({
-  subsets: ["latin"],
-  weight: ["400", "500", "600", "700"],
-  style: ["normal", "italic"],
+const playfair = localFont({
+  src: [
+    { path: "./fonts/PlayfairDisplay-latin.woff2", weight: "400 700", style: "normal" },
+    { path: "./fonts/PlayfairDisplay-Italic-latin.woff2", weight: "400 700", style: "italic" },
+  ],
   variable: "--font-accent",
   display: "swap",
+  fallback: ["Georgia", "serif"],
 })
 
 export default function RootLayout({
