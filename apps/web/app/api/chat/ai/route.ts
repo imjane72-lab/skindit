@@ -4,6 +4,7 @@ import { prisma } from "@/lib/prisma"
 import { apiResponse, apiError, rateLimit, getIp } from "@/lib/api-utils"
 import { ERROR_MESSAGES, mapAnthropicError } from "@/lib/error-messages"
 import { TOOL_DEFINITIONS, executeTool } from "@/lib/chat-tools"
+import { consumeDailyUsage, refundUsage } from "@/lib/usage-limit"
 
 export const dynamic = "force-dynamic"
 
@@ -78,6 +79,30 @@ export async function POST(req: NextRequest) {
 
   const userId = session.user.id
 
+  // 4-1. 일일 사용 횟수 차감 (비관적 락 — lib/usage-limit.ts)
+  //      Claude 호출 전에 차감하고, 답변을 못 받으면 되돌린다.
+  const usage = await consumeDailyUsage(userId, "chat")
+  if (!usage.ok) {
+    if (usage.reason === "limit_exceeded") return apiError(ERROR_MESSAGES.DAILY_USAGE_LIMIT, 429)
+    if (usage.reason === "busy") return apiError(ERROR_MESSAGES.BUSY, 429)
+    return apiError(ERROR_MESSAGES.LOGIN_REQUIRED, 401)
+  }
+
+  try {
+    return await answerChat(apiKey, userId, message, usage.usageId)
+  } catch (err) {
+    // 네트워크 예외 등 예상 못 한 실패 — 차감을 되돌리고 그대로 전파
+    await refundUsage(usage.usageId)
+    throw err
+  }
+}
+
+async function answerChat(
+  apiKey: string,
+  userId: string,
+  message: string,
+  usageId: string,
+) {
   // 5. 최근 채팅 히스토리 불러오기 (컨텍스트용)
   const recentMessages = await prisma.chatMessage.findMany({
     where: { userId },
@@ -123,6 +148,7 @@ export async function POST(req: NextRequest) {
       console.error("[chat/ai] Anthropic error:", res.status, data.error)
       const userMessage = mapAnthropicError(res.status, data.error)
       const responseStatus = res.status >= 500 ? 503 : 502
+      await refundUsage(usageId) // 답변을 못 받았으니 횟수 차감 취소
       return apiError(userMessage, responseStatus)
     }
 

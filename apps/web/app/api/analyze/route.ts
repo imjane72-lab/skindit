@@ -16,7 +16,9 @@
  *   세 출처를 같은 prompt에 결합하고 Claude Haiku 4.5가 generation.
  *
  * [흐름]
- * 1) Rate Limit 검사 (분당 5회, 일일 50회)
+ * 1) Rate Limit 검사 (IP 기준 분당 5회, 일일 50회 — 인스턴스별 메모리, 1차 방어)
+ * 1-1) 로그인 확인 + 사용자별 일일 사용 횟수 차감 (DB + 비관적 락 — lib/usage-limit.ts)
+ *      Claude 호출이 실패하면 차감을 되돌림(refund)
  * 2) 입력에서 성분명 추출
  * 3) Tier 2(MFDS) + Tier 3(pgvector) 병렬 retrieval
  * 4) 두 컨텍스트를 user message에 합쳐 Claude로 전달
@@ -32,6 +34,7 @@ import {
   type SimilarResult,
 } from "@/lib/embedding";
 import { ERROR_MESSAGES, mapAnthropicError } from "@/lib/error-messages";
+import { consumeDailyUsage, refundUsage } from "@/lib/usage-limit";
 
 export const dynamic = "force-dynamic"
 
@@ -153,8 +156,53 @@ export async function POST(req: NextRequest) {
     );
   }
 
+  /* 로그인 필수 — 사용자 단위 일일 사용 제한(비용 상한)을 적용하려면 사용자 식별이 필요.
+   * (비로그인은 원래 클라이언트에서 차단되지만, 서버에서도 강제해 직접 호출로 우회하는 것을 막음) */
+  const session = await auth();
+  const userId = session?.user?.id;
+  if (!userId) {
+    return NextResponse.json(
+      { error: { message: ERROR_MESSAGES.LOGIN_REQUIRED } },
+      { status: 401 }
+    );
+  }
+
   const body = await req.json();
   const { system, user } = body as { system: string; user: string };
+  if (typeof system !== "string" || typeof user !== "string" || !user.trim()) {
+    return NextResponse.json(
+      { error: { message: ERROR_MESSAGES.GENERIC } },
+      { status: 400 }
+    );
+  }
+
+  /* 일일 사용 횟수 차감 (비관적 락 — lib/usage-limit.ts).
+   * Claude 호출 전에 차감하고, 호출이 실패하면 refundUsage로 되돌린다. */
+  const usage = await consumeDailyUsage(userId, "analysis");
+  if (!usage.ok) {
+    const [message, status] =
+      usage.reason === "limit_exceeded" ? [ERROR_MESSAGES.DAILY_USAGE_LIMIT, 429]
+      : usage.reason === "busy" ? [ERROR_MESSAGES.BUSY, 429]
+      : [ERROR_MESSAGES.LOGIN_REQUIRED, 401];
+    return NextResponse.json({ error: { message } }, { status });
+  }
+
+  try {
+    return await callClaude(apiKey, system, user, userId, usage.usageId);
+  } catch (err) {
+    // 네트워크 예외 등 예상 못 한 실패 — 차감을 되돌리고 그대로 전파
+    await refundUsage(usage.usageId);
+    throw err;
+  }
+}
+
+async function callClaude(
+  apiKey: string,
+  system: string,
+  user: string,
+  userId: string,
+  usageId: string,
+): Promise<Response> {
 
   /* 입력에서 성분명을 추출해 MFDS 조회 키로 사용.
    * (1,2-헥산다이올처럼 숫자 사이 콤마는 보호 후 다시 복원,
@@ -186,11 +234,7 @@ export async function POST(req: NextRequest) {
       .filter(s => s.length > 0 && s.toLowerCase() !== "none");
   }
 
-  /* Tier 3 RAG는 로그인 사용자에 한해 본인 히스토리에서 유사 분석을 회수해 prompt에 결합.
-   * 비로그인은 클라이언트가 차단하지만(CLAUDE.md §5.1), 서버 라우트 자체는 인증을 강제하지
-   * 않으므로 session이 없으면 Tier 3만 자동 skip. */
-  const session = await auth();
-  const userId = session?.user?.id ?? null;
+  /* Tier 3 RAG는 본인 히스토리에서 유사 분석을 회수해 prompt에 결합 (POST에서 로그인 강제). */
 
   /* Tier 2(MFDS) + Tier 3(pgvector) 병렬 retrieval.
    * 두 외부 의존성은 서로 독립적이라 동시에 fetch해 latency를 최소화.
@@ -256,6 +300,7 @@ export async function POST(req: NextRequest) {
       const userMessage = mapAnthropicError(status, errBody.error);
       // 5xx 계열은 503으로, 그 외는 502(Bad Gateway — 외부 의존성 문제)로 통일
       const responseStatus = status >= 500 ? 503 : 502;
+      await refundUsage(usageId); // 분석을 못 받았으니 횟수 차감 취소
       return NextResponse.json(
         { error: { message: userMessage } },
         { status: responseStatus }
@@ -275,6 +320,7 @@ export async function POST(req: NextRequest) {
     });
   }
 
+  await refundUsage(usageId);
   return NextResponse.json(
     { error: { message: ERROR_MESSAGES.SERVICE_OUTAGE } },
     { status: 503 }

@@ -186,9 +186,17 @@ export default function ChatPage() {
           body: JSON.stringify({ message: trimmed }),
         });
 
-        if (!res.ok) throw new Error("API error");
+        const data = await res.json().catch(() => null);
+        if (!res.ok) {
+          // 서버가 보낸 안전한 한국어 메시지(일일 한도 초과 등)가 있으면 그대로 보여줌
+          const serverMsg: string | undefined = data?.error?.message;
+          if (serverMsg) {
+            setMessages((prev) => [...prev, { id: uid(), role: "ai", text: serverMsg, timestamp: new Date() }]);
+            return;
+          }
+          throw new Error("API error");
+        }
 
-        const data = await res.json();
         const aiText = data?.content || "죄송해요, 잠시 문제가 생겼어요. 다시 한번 말해주세요! 🙏";
 
         const aiMsg: Message = { id: uid(), role: "ai", text: aiText, timestamp: new Date() };
