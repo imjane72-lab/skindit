@@ -12,6 +12,8 @@
 export const ERROR_MESSAGES = {
   RATE_LIMIT_PER_MINUTE: "요청이 너무 많아요. 1분 후 다시 시도해주세요.",
   RATE_LIMIT_PER_DAY: "오늘 요청 한도를 초과했어요. 내일 다시 시도해주세요.",
+  DAILY_USAGE_LIMIT: "오늘 사용 가능한 횟수를 모두 사용했어요. 내일 다시 이용해주세요.",
+  LOGIN_REQUIRED: "로그인이 필요해요.",
   SERVICE_UNAVAILABLE: "분석 서비스를 일시적으로 이용할 수 없어요. 잠시 후 다시 시도해주세요.",
   SERVICE_OUTAGE: "분석 서비스에 일시적인 장애가 발생했어요. 잠시 후 다시 시도해주세요.",
   BUSY: "지금 사용량이 많아요. 잠시 후 다시 시도해주세요.",
