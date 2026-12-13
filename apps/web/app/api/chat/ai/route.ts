@@ -83,9 +83,9 @@ export async function POST(req: NextRequest) {
   //      Claude 호출 전에 차감하고, 답변을 못 받으면 되돌린다.
   const usage = await consumeDailyUsage(userId, "chat")
   if (!usage.ok) {
-    return usage.reason === "limit_exceeded"
-      ? apiError(ERROR_MESSAGES.DAILY_USAGE_LIMIT, 429)
-      : apiError(ERROR_MESSAGES.LOGIN_REQUIRED, 401)
+    if (usage.reason === "limit_exceeded") return apiError(ERROR_MESSAGES.DAILY_USAGE_LIMIT, 429)
+    if (usage.reason === "busy") return apiError(ERROR_MESSAGES.BUSY, 429)
+    return apiError(ERROR_MESSAGES.LOGIN_REQUIRED, 401)
   }
 
   try {

@@ -42,7 +42,19 @@ export function startOfTodayKST(now: Date = new Date()): Date {
 
 export type ConsumeResult =
   | { ok: true; usageId: string; remaining: number }
-  | { ok: false; reason: "limit_exceeded" | "user_not_found" }
+  | { ok: false; reason: "limit_exceeded" | "user_not_found" | "busy" }
+
+/**
+ * 락 대기 상한. 같은 사용자의 요청이 한꺼번에 몰려(연타·병렬 호출) 줄이 길어지면
+ * 끝없이 기다리지 않고 "busy"로 끊어 "잠시 후 다시" 안내한다. (Prisma P2028)
+ * - maxWait: 커넥션 풀에서 트랜잭션을 시작하기까지 기다리는 최대 시간
+ * - timeout: 트랜잭션(락 대기 포함) 전체 최대 시간
+ */
+const TX_OPTIONS = { maxWait: 5_000, timeout: 10_000 } as const
+
+function isTransactionTimeout(err: unknown): boolean {
+  return typeof err === "object" && err !== null && (err as { code?: string }).code === "P2028"
+}
 
 /**
  * 오늘 사용 가능 횟수가 남아 있으면 1회를 기록(차감)하고 usageId를 반환한다.
@@ -54,6 +66,22 @@ export async function consumeDailyUsage(
 ): Promise<ConsumeResult> {
   const limit = DAILY_LIMITS[type]
 
+  try {
+    return await consumeInTransaction(userId, type, limit)
+  } catch (err) {
+    if (isTransactionTimeout(err)) {
+      // 데이터는 롤백되어 안전함. 500 대신 "잠시 후 다시"로 응답하도록 busy 반환
+      return { ok: false, reason: "busy" }
+    }
+    throw err
+  }
+}
+
+async function consumeInTransaction(
+  userId: string,
+  type: UsageType,
+  limit: number,
+): Promise<ConsumeResult> {
   return prisma.$transaction(async (tx) => {
     // 🔒 비관적 락: 같은 사용자의 동시 요청은 여기서 대기했다가 순서대로 진행
     const locked = await tx.$queryRaw<{ id: string }[]>`
@@ -72,7 +100,7 @@ export async function consumeDailyUsage(
 
     const log = await tx.usageLog.create({ data: { userId, type } })
     return { ok: true as const, usageId: log.id, remaining: limit - usedToday - 1 }
-  })
+  }, TX_OPTIONS)
   // 트랜잭션 종료(커밋) 시점에 락 해제
 }
 

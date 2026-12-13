@@ -180,10 +180,11 @@ export async function POST(req: NextRequest) {
    * Claude 호출 전에 차감하고, 호출이 실패하면 refundUsage로 되돌린다. */
   const usage = await consumeDailyUsage(userId, "analysis");
   if (!usage.ok) {
-    return NextResponse.json(
-      { error: { message: usage.reason === "limit_exceeded" ? ERROR_MESSAGES.DAILY_USAGE_LIMIT : ERROR_MESSAGES.LOGIN_REQUIRED } },
-      { status: usage.reason === "limit_exceeded" ? 429 : 401 }
-    );
+    const [message, status] =
+      usage.reason === "limit_exceeded" ? [ERROR_MESSAGES.DAILY_USAGE_LIMIT, 429]
+      : usage.reason === "busy" ? [ERROR_MESSAGES.BUSY, 429]
+      : [ERROR_MESSAGES.LOGIN_REQUIRED, 401];
+    return NextResponse.json({ error: { message } }, { status });
   }
 
   try {
