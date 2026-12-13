@@ -70,6 +70,7 @@ model User {
   skinProfile        SkinProfile? /// 1:1 피부 프로필
   analysisHistory    AnalysisHistory[] /// 성분 분석 기록
   skinDiary          SkinDiary[] /// 피부 일지
+  usageLogs          UsageLog[] /// AI 사용 기록 (일일 사용 횟수 제한용)
   chatMessages       ChatMessage[] /// AI 상담 대화
 
   @@map("users")
@@ -139,6 +140,19 @@ model SkinDiary {
 
   @@index([userId, date(sort: Desc)]) /// 사용자별 날짜순 조회 최적화
   @@map("skin_diary")
+}
+
+/// AI 사용 기록 — 1행 = Claude API 호출 1회. 사용자별 일일 사용 횟수 제한(lib/usage-limit.ts)에 사용
+model UsageLog {
+  id        String   @id @default(cuid())
+  userId    String   @map("user_id")
+  type      String /// "analysis" | "chat"
+  createdAt DateTime @default(now()) @map("created_at")
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, type, createdAt]) /// "오늘 이 사용자의 이 타입 사용 횟수" COUNT 최적화
+  @@map("usage_logs")
 }
 
 /// AI 상담 채팅 메시지
