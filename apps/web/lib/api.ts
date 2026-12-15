@@ -156,6 +156,20 @@ function recoverJson(raw: string): ReturnType<typeof JSON.parse> {
   throw new Error("Unrecoverable JSON after repair attempts")
 }
 
+/** 배열·문자열·null이 아닌 일반 객체인지 */
+function isPlainObject(v: unknown): v is Record<string, unknown> {
+  return typeof v === "object" && v !== null && !Array.isArray(v)
+}
+
+/**
+ * Claude가 JSON 앞에 "분석해볼게요!" 같은 문장을 붙인 경우 첫 `{`부터 잘라낸다.
+ * 끝은 자르지 않는다 — 잘린(truncated) 응답 복구는 recoverJson이 맡는다.
+ */
+function extractJsonStart(text: string): string {
+  const start = text.indexOf("{")
+  return start > 0 ? text.slice(start) : text
+}
+
 /**
  * 분석 결과를 JSON으로 받아오는 메인 호출.
  * Claude는 JSON 스키마에 맞춰 응답하지만, max_tokens 한도에 걸려
@@ -174,11 +188,13 @@ function recoverJson(raw: string): ReturnType<typeof JSON.parse> {
  * @param sys     system prompt
  * @param usr     user message
  * @param onChunk SSE 토큰이 도착할 때마다 누적 텍스트 콜백 (loading UI용, 선택)
+ * @param requiredKey 결과 객체에 꼭 있어야 하는 필드 (예: "overall_score"). 없으면 깨진 응답으로 보고 재시도
  */
 export async function callAI(
   sys: string,
   usr: string,
-  onChunk?: (partial: string) => void
+  onChunk?: (partial: string) => void,
+  requiredKey?: string
 ): Promise<ReturnType<typeof JSON.parse>> {
   const RETRIES = 1
   for (let attempt = 0; attempt <= RETRIES; attempt++) {
@@ -204,13 +220,23 @@ export async function callAI(
       // Claude가 ```json 코드펜스로 감싸는 경우가 있어 제거 후 파싱.
       // max_tokens 한도로 끝이 잘리거나(truncation) 문자열이 깨진 경우까지
       // recoverJson이 단계적으로 복구 (마지막엔 유효 구간만 살림).
-      const raw = text.replace(/```json|```/g, "").trim()
+      const raw = extractJsonStart(text.replace(/```json|```/g, "").trim())
+      let parsed: unknown
       try {
-        return recoverJson(raw)
+        parsed = recoverJson(raw)
       } catch {
         // 복구 단계까지 모두 실패 — 재시도 가능하도록 마커 에러로 외부 catch에 위임
         throw new JsonParseFailure(raw)
       }
+      // jsonrepair는 일반 문장도 "문자열"로, 문장+JSON은 "배열"로 바꿔 파싱에 성공시킨다.
+      // 그대로 넘기면 점수 0·빈 결과 화면이 뜨므로, 분석 객체가 아니면 실패로 처리해 재시도한다.
+      if (
+        !isPlainObject(parsed) ||
+        (requiredKey !== undefined && !(requiredKey in parsed))
+      ) {
+        throw new JsonParseFailure(raw)
+      }
+      return parsed
     } catch (e) {
       // 재시도 대상 — 네트워크 blip이거나 모델 응답이 깨진 경우
       const retryable = e instanceof TypeError || e instanceof JsonParseFailure

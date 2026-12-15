@@ -157,7 +157,8 @@ export function useAnalysis({
       const raw = await callAI(
         sys,
         `${nameA} 성분:\n${textA}\n\n${nameB} 성분:\n${textB}${profileCtx}${getIngredientContext([...textA.split(","), ...textB.split(",")].map((s) => s.trim()).filter(Boolean))}\n\n※ A/B 대신 "${nameA}", "${nameB}" 이름으로 대답해주세요.`,
-        (partial) => setStreamingPreview(partial)
+        (partial) => setStreamingPreview(partial),
+        "score_a"
       )
       sanitizeAnalysisResult(raw)
       const enriched = { ...raw, compareNameA: nameA, compareNameB: nameB }
@@ -223,7 +224,8 @@ export function useAnalysis({
             .map((s) => s.trim())
             .filter(Boolean)
         )}`,
-        (partial) => setStreamingPreview(partial)
+        (partial) => setStreamingPreview(partial),
+        "overall_score"
       )
       sanitizeAnalysisResult(raw)
       // 헤더 표시용 제품 이름을 결과 객체에 포함시켜 새로고침 후에도 유지
@@ -277,7 +279,8 @@ export function useAnalysis({
               .filter(Boolean)
           )
         )}`,
-        (partial) => setStreamingPreview(partial)
+        (partial) => setStreamingPreview(partial),
+        "routine_score"
       )
       sanitizeAnalysisResult(raw)
       if (raw.routine_score && (raw.routine_score as number) <= 10)
