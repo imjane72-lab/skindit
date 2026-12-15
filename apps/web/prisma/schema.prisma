@@ -71,6 +71,7 @@ model User {
   analysisHistory    AnalysisHistory[] /// 성분 분석 기록
   skinDiary          SkinDiary[] /// 피부 일지
   usageLogs          UsageLog[] /// AI 사용 기록 (일일 사용 횟수 제한용)
+  analysisCache      AnalysisCache[] /// AI 분석 결과 캐시 (같은 입력 → 같은 결과)
   chatMessages       ChatMessage[] /// AI 상담 대화
 
   @@map("users")
@@ -153,6 +154,21 @@ model UsageLog {
 
   @@index([userId, type, createdAt]) /// "오늘 이 사용자의 이 타입 사용 횟수" COUNT 최적화
   @@map("usage_logs")
+}
+
+/// AI 분석 결과 캐시 — 같은 사용자가 같은 입력으로 분석하면 같은 결과(점수)를 돌려주기 위함
+/// key = sha256(모델 + 시스템 프롬프트 + 사용자 입력). 사용자별로 분리 (Tier 3 RAG가 본인 기록을 쓰므로)
+model AnalysisCache {
+  id        String   @id @default(cuid())
+  userId    String   @map("user_id")
+  key       String /// 입력 해시 (sha256 hex)
+  text      String /// Claude 응답 원문 (검증된 JSON 문자열)
+  createdAt DateTime @default(now()) @map("created_at")
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, key])
+  @@map("analysis_cache")
 }
 
 /// AI 상담 채팅 메시지

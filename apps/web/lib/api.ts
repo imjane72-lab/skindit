@@ -202,7 +202,8 @@ export async function callAI(
       const res = await fetch("/api/analyze", {
         method: "POST",
         headers: API_HEADERS,
-        body: JSON.stringify({ system: sys, user: usr }),
+        // cacheKey: 서버가 같은 입력의 결과를 저장·재사용할 때 검증할 필수 필드 (점수 일관성)
+        body: JSON.stringify({ system: sys, user: usr, cacheKey: requiredKey }),
       })
 
       // 서버는 SSE 시작 전 에러를 JSON으로 차단 → Content-Type으로 분기

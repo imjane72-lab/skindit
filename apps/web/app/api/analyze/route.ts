@@ -23,8 +23,13 @@
  * 3) Tier 2(MFDS) + Tier 3(pgvector) 병렬 retrieval
  * 4) 두 컨텍스트를 user message에 합쳐 Claude로 전달
  * 5) Anthropic 응답 본문(SSE)을 Response 객체에 그대로 실어 반환
+ *
+ * [점수 일관성]
+ * - temperature 0: 매번 가장 확률 높은 답을 골라 같은 입력의 결과 흔들림을 줄임
+ * - 결과 캐시(lib/analysis-cache.ts): 같은 사용자 + 같은 입력이면 저장된 결과를 그대로 반환
+ *   (캐시 적중 시 Claude를 부르지 않으므로 사용 횟수도 차감하지 않음)
  */
-import { NextRequest, NextResponse } from "next/server";
+import { NextRequest, NextResponse, after } from "next/server";
 import { auth } from "@/lib/auth";
 import { getMfdsContext } from "@/lib/mfds-api";
 import {
@@ -35,8 +40,26 @@ import {
 } from "@/lib/embedding";
 import { ERROR_MESSAGES, mapAnthropicError } from "@/lib/error-messages";
 import { consumeDailyUsage, refundUsage } from "@/lib/usage-limit";
+import {
+  buildCacheKey,
+  cacheFromStream,
+  cachedTextToSse,
+  getCachedAnalysis,
+  isCacheableKey,
+  type CacheableKey,
+} from "@/lib/analysis-cache";
 
 export const dynamic = "force-dynamic"
+
+const MODEL = "claude-haiku-4-5-20251001";
+// 0 = 가장 확률 높은 답만 선택 → 같은 입력에 같은(에 가까운) 결과. 기본값 1.0은 매번 점수가 흔들림
+const TEMPERATURE = 0;
+
+const SSE_HEADERS = {
+  "Content-Type": "text/event-stream",
+  "Cache-Control": "no-cache, no-transform",
+  Connection: "keep-alive",
+};
 
 /* ────────────────────────────────────────────────────────────
  * Rate Limiter — IP 기반 메모리 카운터
@@ -168,12 +191,30 @@ export async function POST(req: NextRequest) {
   }
 
   const body = await req.json();
-  const { system, user } = body as { system: string; user: string };
+  const { system, user, cacheKey } = body as {
+    system: string;
+    user: string;
+    cacheKey?: unknown; // 분석 결과의 필수 필드명 — 있을 때만 캐시 사용 (single/routine/compare)
+  };
   if (typeof system !== "string" || typeof user !== "string" || !user.trim()) {
     return NextResponse.json(
       { error: { message: ERROR_MESSAGES.GENERIC } },
       { status: 400 }
     );
+  }
+
+  /* 같은 사용자가 같은 입력으로 분석했던 결과가 있으면 그대로 반환 → 점수 일관성.
+   * Claude를 부르지 않으므로 사용 횟수도 차감하지 않는다. */
+  const cache = isCacheableKey(cacheKey)
+    ? { requiredKey: cacheKey, key: buildCacheKey([MODEL, String(TEMPERATURE), system, user]) }
+    : null;
+  if (cache) {
+    const cached = await getCachedAnalysis(userId, cache.key);
+    if (cached) {
+      return new Response(cachedTextToSse(cached), {
+        headers: { ...SSE_HEADERS, "X-Analysis-Cache": "hit" },
+      });
+    }
   }
 
   /* 일일 사용 횟수 차감 (비관적 락 — lib/usage-limit.ts).
@@ -188,7 +229,7 @@ export async function POST(req: NextRequest) {
   }
 
   try {
-    return await callClaude(apiKey, system, user, userId, usage.usageId);
+    return await callClaude(apiKey, system, user, userId, usage.usageId, cache);
   } catch (err) {
     // 네트워크 예외 등 예상 못 한 실패 — 차감을 되돌리고 그대로 전파
     await refundUsage(usage.usageId);
@@ -202,6 +243,7 @@ async function callClaude(
   user: string,
   userId: string,
   usageId: string,
+  cache: { requiredKey: CacheableKey; key: string } | null,
 ): Promise<Response> {
 
   /* 입력에서 성분명을 추출해 MFDS 조회 키로 사용.
@@ -274,7 +316,8 @@ async function callClaude(
       method: "POST",
       headers: reqHeaders,
       body: JSON.stringify({
-        model: "claude-haiku-4-5-20251001",
+        model: MODEL,
+        temperature: TEMPERATURE,
         // 분석 결과 JSON은 점수/주목/주의/안전/콤보/가이드 등으로 길어 truncation
         // 빈도 높음. Haiku 4.5 출력 한계는 64K이며, concern_analysis 중간에서
         // 잘리는 사례가 8K로도 재발해 16K로 상향. jsonrepair는 2차 방어로 유지.
@@ -311,13 +354,14 @@ async function callClaude(
      * - text/event-stream: SSE 표준 MIME
      * - no-cache, no-transform: Vercel/CDN의 buffering 방지 (실시간성 유지)
      * - keep-alive: 긴 응답 동안 커넥션 유지 */
-    return new Response(res.body, {
-      headers: {
-        "Content-Type": "text/event-stream",
-        "Cache-Control": "no-cache, no-transform",
-        Connection: "keep-alive",
-      },
-    });
+    if (!cache) return new Response(res.body, { headers: SSE_HEADERS });
+
+    /* 스트림을 둘로 복사(tee): 하나는 그대로 클라이언트로(지연 없음),
+     * 하나는 서버가 끝까지 읽어 정상 결과일 때만 캐시에 저장.
+     * after(): 응답을 보낸 뒤에도 저장 작업이 끝날 때까지 함수가 살아 있게 함 (Vercel). */
+    const [toClient, toCache] = res.body.tee();
+    after(() => cacheFromStream(toCache, userId, cache.key, cache.requiredKey));
+    return new Response(toClient, { headers: SSE_HEADERS });
   }
 
   await refundUsage(usageId);
