@@ -1,4 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
+import { auth } from "@/lib/auth";
+import { ERROR_MESSAGES } from "@/lib/error-messages";
+import { consumeDailyUsage, refundUsage } from "@/lib/usage-limit";
 
 export const dynamic = "force-dynamic"
 
@@ -47,6 +50,13 @@ export async function POST(req: NextRequest) {
     );
   }
 
+  // Claude Vision 비용이 나가므로 로그인 사용자만 허용 (화면에서 막아도 API 직접 호출은 막히지 않음)
+  const session = await auth();
+  const userId = session?.user?.id;
+  if (!userId) {
+    return NextResponse.json({ error: ERROR_MESSAGES.LOGIN_REQUIRED }, { status: 401 });
+  }
+
   const apiKey = process.env.ANTHROPIC_API_KEY;
   if (!apiKey) {
     return NextResponse.json(
@@ -83,6 +93,33 @@ export async function POST(req: NextRequest) {
   const media_type = match[1] as "image/jpeg" | "image/png" | "image/gif" | "image/webp";
   const base64_data = match[2];
 
+  /* 일일 사용 횟수 차감 (비관적 락 — lib/usage-limit.ts).
+   * Claude 호출 전에 차감하고, 호출이 실패하면 refundUsage로 되돌린다. */
+  const usage = await consumeDailyUsage(userId, "ocr");
+  if (!usage.ok) {
+    const [message, status] =
+      usage.reason === "limit_exceeded" ? [ERROR_MESSAGES.DAILY_USAGE_LIMIT, 429]
+      : usage.reason === "busy" ? [ERROR_MESSAGES.BUSY, 429]
+      : [ERROR_MESSAGES.LOGIN_REQUIRED, 401];
+    return NextResponse.json({ error: message }, { status });
+  }
+
+  try {
+    return await callVision(apiKey, media_type, base64_data, isEn, usage.usageId);
+  } catch (err) {
+    // 네트워크 예외 등 — 차감을 되돌리고 그대로 전파
+    await refundUsage(usage.usageId);
+    throw err;
+  }
+}
+
+async function callVision(
+  apiKey: string,
+  media_type: "image/jpeg" | "image/png" | "image/gif" | "image/webp",
+  base64_data: string | undefined, // 정규식에서 이미 검사됨 (match[2])
+  isEn: boolean,
+  usageId: string,
+) {
   const res = await fetch("https://api.anthropic.com/v1/messages", {
     method: "POST",
     headers: {
@@ -131,6 +168,7 @@ export async function POST(req: NextRequest) {
   const data = await res.json();
 
   if (data.error) {
+    await refundUsage(usageId); // 인식 결과를 못 받았으니 횟수 차감 취소
     return NextResponse.json({ error: data.error.message || data.error }, { status: 400 });
   }
 

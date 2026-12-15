@@ -44,6 +44,8 @@ export function getApiDocs() {
           responses: {
             200: { description: "OCR 성공", content: { "application/json": { schema: { properties: { text: { type: "string" } } } } } },
             400: { description: "잘못된 이미지" },
+            401: { description: "인증 필요" },
+            429: { description: "Rate limit 또는 일일 사용 횟수(20회) 초과" },
           },
         },
       },
