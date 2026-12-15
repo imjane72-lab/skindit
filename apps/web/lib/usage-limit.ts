@@ -26,6 +26,8 @@ import { prisma } from "@/lib/prisma"
 export const DAILY_LIMITS = {
   analysis: 30, // /api/analyze — 성분 분석, 다이어리 팁 등
   chat: 50, // /api/chat/ai — AI 피부 상담
+  ocr: 20, // /api/ocr — 전성분 사진 인식 (Claude Vision)
+  search: 10, // /api/oliveyoung — 올리브영 검색. 캐시에 없어 ScrapingBee를 부를 때만 차감
 } as const
 
 export type UsageType = keyof typeof DAILY_LIMITS

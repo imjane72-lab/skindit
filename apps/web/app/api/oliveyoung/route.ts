@@ -31,6 +31,9 @@
  */
 import { NextRequest, NextResponse } from "next/server"
 import { PrismaClient } from "@prisma/client"
+import { auth } from "@/lib/auth"
+import { ERROR_MESSAGES } from "@/lib/error-messages"
+import { consumeDailyUsage, refundUsage } from "@/lib/usage-limit"
 
 const prisma = new PrismaClient()
 
@@ -243,6 +246,13 @@ export async function POST(req: NextRequest) {
   const limit = rateLimit(ip)
   if (!limit.ok) return NextResponse.json({ error: limit.msg }, { status: 429 })
 
+  // ScrapingBee 크레딧이 나가므로 로그인 사용자만 허용 (화면에서 막아도 API 직접 호출은 막히지 않음)
+  const session = await auth()
+  const userId = session?.user?.id
+  if (!userId) {
+    return NextResponse.json({ error: ERROR_MESSAGES.LOGIN_REQUIRED }, { status: 401 })
+  }
+
   const apiKey = process.env.SCRAPINGBEE_API_KEY
   if (!apiKey) {
     return NextResponse.json(
@@ -270,6 +280,7 @@ export async function POST(req: NextRequest) {
   }
 
   const normalizedKeyword = keyword.trim().toLowerCase()
+  let usageId: string | null = null
 
   try {
     // ── 0단계: 캐시 확인 (DB에 저장된 이전 크롤링 결과 — 영구 캐시) ──
@@ -289,6 +300,17 @@ export async function POST(req: NextRequest) {
         cached: true,
       })
     }
+
+    // 캐시에 없을 때만 차감 — 여기서부터 ScrapingBee 크레딧이 실제로 쓰인다
+    const usage = await consumeDailyUsage(userId, "search")
+    if (!usage.ok) {
+      const [message, status] =
+        usage.reason === "limit_exceeded" ? [ERROR_MESSAGES.DAILY_USAGE_LIMIT, 429]
+        : usage.reason === "busy" ? [ERROR_MESSAGES.BUSY, 429]
+        : [ERROR_MESSAGES.LOGIN_REQUIRED, 401]
+      return NextResponse.json({ error: message }, { status })
+    }
+    usageId = usage.usageId
 
     // ── 1단계: 검색 결과 페이지 (premium_proxy 없이 → 5크레딧 절약) ──
     const searchUrl = `https://www.oliveyoung.co.kr/store/search/getSearchMain.do?query=${encodeURIComponent(
@@ -360,6 +382,8 @@ export async function POST(req: NextRequest) {
       ingredients,
     })
   } catch (err) {
+    // ScrapingBee 요청 자체가 실패한 경우 — 결과를 못 받았으니 차감 취소
+    if (usageId) await refundUsage(usageId)
     return NextResponse.json(
       {
         error:
